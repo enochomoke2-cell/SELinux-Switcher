@@ -4,7 +4,6 @@ import android.app.Activity
 import android.os.Build
 import android.os.Bundle
 import android.graphics.Color
-import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
@@ -16,17 +15,26 @@ import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
+    @Volatile private var working = false
+    private var selectedSu: String? = null
     private lateinit var status: TextView
     private lateinit var details: TextView
     private lateinit var log: TextView
     private lateinit var permissive: Button
     private lateinit var enforcing: Button
 
+    private val suCandidates = listOf(
+        "su",
+        "/data/adb/df/sbin/su",
+        "/data/adb/magisk/su",
+        "/system/xbin/su",
+        "/system/bin/su"
+    )
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.rgb(16, 19, 24)
         window.navigationBarColor = Color.rgb(16, 19, 24)
-        window.decorView.systemUiVisibility = 0
         buildUi()
         refresh()
     }
@@ -42,7 +50,7 @@ class MainActivity : Activity() {
         scroll.addView(content)
 
         content.addView(text("SELinux Switcher", 26, Color.WHITE, true))
-        content.addView(text("Inspect SELinux and use an existing root provider.", 14, 0xFFB8C0CC.toInt()))
+        content.addView(text("Inspect SELinux and use a compatible installed root provider.", 14, 0xFFB8C0CC.toInt()))
         content.addView(space(18))
 
         status = text("Checking SELinux…", 22, 0xFF80CBC4.toInt(), true)
@@ -59,8 +67,7 @@ class MainActivity : Activity() {
         enforcing = button("Restore Enforcing") { changeMode(true) }
         content.addView(permissive)
         content.addView(enforcing)
-        val refresh = button("Refresh status") { refresh() }
-        content.addView(refresh)
+        content.addView(button("Refresh status") { refresh() })
 
         content.addView(space(18))
         content.addView(text("DIAGNOSTICS", 12, 0xFF80CBC4.toInt(), true))
@@ -68,7 +75,7 @@ class MainActivity : Activity() {
         log.setPadding(0, dp(8), 0, 0)
         content.addView(log)
         content.addView(space(18))
-        content.addView(text("Security notice: Permissive SELinux weakens Android security. This app does not include an exploit and cannot grant root. A compatible external su provider is required. Changes may be blocked by the kernel and may not survive reboot.", 12, 0xFFFFCC80.toInt()))
+        content.addView(text("Root access is not created by this app. It checks standard su locations and the AnonySHU/DFRoot su path, if installed and permitted. The AnonySHU kernel module found in the supplied APK targets a different kernel generation and is not bundled or loaded. Permissive SELinux weakens Android security.", 12, 0xFFFFCC80.toInt()))
 
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
@@ -77,8 +84,18 @@ class MainActivity : Activity() {
     private fun refresh() {
         setBusy(true)
         worker.execute {
+            selectedSu = null
+            var rootResult = ShellResult(127, "No supported su executable found")
+            for (candidate in suCandidates) {
+                val test = runSu(candidate, "id")
+                if (test.exitCode == 0 && test.output.contains("uid=0")) {
+                    selectedSu = candidate
+                    rootResult = test
+                    break
+                }
+                if (candidate == "su" || File(candidate).exists()) rootResult = test
+            }
             val state = readMode()
-            val rootCheck = runSu("id")
             val kernel = System.getProperty("os.version") ?: "unknown"
             val abi = Build.SUPPORTED_ABIS.joinToString()
             val family = kernel.substringBefore('-').split('.').take(2).joinToString(".")
@@ -91,12 +108,12 @@ Kernel: $kernel
 Kernel family: $family (diagnostic only)
 ABI: $abi
 Kernel type: $gki
-Root interface: ${if (rootCheck.exitCode == 0 && rootCheck.output.contains("uid=0")) "su returned uid=0" else "No usable su access detected"}
+Root interface: ${selectedSu ?: "No usable su access detected"}
 """.trimIndent()
             runOnUiThread {
                 status.text = "SELinux: ${state ?: "UNKNOWN"}"
                 details.text = report
-                log.text = if (rootCheck.exitCode == 0) rootCheck.output else "Root check: ${rootCheck.output.ifBlank { "su unavailable or permission denied" }}"
+                log.text = if (selectedSu != null) "Root check succeeded using $selectedSu\n${rootResult.output}" else "Root check failed. Last result: ${rootResult.output.ifBlank { "su unavailable or permission denied" }}"
                 setBusy(false)
             }
         }
@@ -105,13 +122,15 @@ Root interface: ${if (rootCheck.exitCode == 0 && rootCheck.output.contains("uid=
     private fun changeMode(enforcingMode: Boolean) {
         setBusy(true)
         worker.execute {
-            val desired = if (enforcingMode) "1" else "0"
-            val result = runSu("setenforce $desired")
+            val su = selectedSu
+            val result = if (su == null) ShellResult(127, "No root provider passed the uid=0 check. Install/configure a compatible root provider first.") else runSu(su, "setenforce ${if (enforcingMode) "1" else "0"}")
             val state = readMode()
             runOnUiThread {
                 status.text = "SELinux: ${state ?: "UNKNOWN"}"
+                val desired = if (enforcingMode) "1" else "0"
                 val expected = if (enforcingMode) "ENFORCING" else "PERMISSIVE"
                 log.text = buildString {
+                    append("Root provider: ${su ?: "none"}\n")
                     append("Command: setenforce $desired\n")
                     append("su exit code: ${result.exitCode}\n")
                     append("Output: ${result.output.ifBlank { "(no output)" }}\n")
@@ -124,10 +143,13 @@ Root interface: ${if (rootCheck.exitCode == 0 && rootCheck.output.contains("uid=
     }
 
     private fun readMode(): String? {
-        val result = runSu("getenforce")
-        if (result.exitCode == 0) {
-            val value = result.output.trim().lineSequence().lastOrNull()?.uppercase()
-            if (value == "ENFORCING" || value == "PERMISSIVE" || value == "DISABLED") return value
+        val su = selectedSu
+        if (su != null) {
+            val result = runSu(su, "getenforce")
+            if (result.exitCode == 0) {
+                val value = result.output.trim().lineSequence().lastOrNull()?.uppercase()
+                if (value == "ENFORCING" || value == "PERMISSIVE" || value == "DISABLED") return value
+            }
         }
         return try {
             when (File("/sys/fs/selinux/enforce").readText().trim()) {
@@ -140,10 +162,9 @@ Root interface: ${if (rootCheck.exitCode == 0 && rootCheck.output.contains("uid=
 
     private data class ShellResult(val exitCode: Int, val output: String)
 
-    // Only fixed, app-authored commands are passed here; no user input is interpolated.
-    private fun runSu(command: String): ShellResult {
+    private fun runSu(executable: String, command: String): ShellResult {
         return try {
-            val process = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
+            val process = ProcessBuilder(executable, "-c", command).redirectErrorStream(true).start()
             val completed = process.waitFor(8, TimeUnit.SECONDS)
             if (!completed) {
                 process.destroyForcibly()
@@ -159,6 +180,7 @@ Root interface: ${if (rootCheck.exitCode == 0 && rootCheck.output.contains("uid=
     }
 
     private fun setBusy(busy: Boolean) {
+        working = busy
         permissive.isEnabled = !busy
         enforcing.isEnabled = !busy
     }
@@ -166,7 +188,7 @@ Root interface: ${if (rootCheck.exitCode == 0 && rootCheck.output.contains("uid=
     private fun button(label: String, action: () -> Unit) = Button(this).apply {
         text = label
         isAllCaps = false
-        setOnClickListener { action() }
+        setOnClickListener { if (!working) action() }
     }
 
     private fun text(value: String, size: Int, color: Int, bold: Boolean = false) = TextView(this).apply {

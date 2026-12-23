@@ -144,11 +144,15 @@ Root interface: ${if (rootCheck.exitCode == 0 && rootCheck.output.contains("uid=
     private fun runSu(command: String): ShellResult {
         return try {
             val process = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            if (!process.waitFor(8, TimeUnit.SECONDS)) {
+            val completed = process.waitFor(8, TimeUnit.SECONDS)
+            if (!completed) {
                 process.destroyForcibly()
+                process.waitFor(1, TimeUnit.SECONDS)
                 ShellResult(124, "su command timed out")
-            } else ShellResult(process.exitValue(), output.trim())
+            } else {
+                val output = process.inputStream.bufferedReader().use { it.readText() }
+                ShellResult(process.exitValue(), output.trim())
+            }
         } catch (e: Exception) {
             ShellResult(127, e.javaClass.simpleName + ": " + (e.message ?: "su unavailable"))
         }

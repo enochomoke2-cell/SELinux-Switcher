@@ -12,7 +12,7 @@ The app never silently installs modules, patches boot images, changes bootloader
 
 - Shows Android release, SDK, device, ABI, kernel release, and GKI/non-GKI *heuristic*.
 - Shows current SELinux mode.
-- Checks whether an external `su` interface is available.
+- Checks standard `su` locations and the AnonySHU/DFRoot path `/data/adb/df/sbin/su`, when installed and permitted.
 - Requests `setenforce 0` or `setenforce 1` and verifies the resulting mode.
 - Provides diagnostic output when a provider is unavailable or the kernel refuses the change.
 
